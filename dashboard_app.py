@@ -4,6 +4,7 @@ import firebase_admin
 from firebase_admin import credentials, firestore
 from datetime import datetime
 import json
+import os
 
 # 1. CONFIGURACIÓN DE PÁGINA STREAMLIT
 st.set_page_config(
@@ -13,21 +14,44 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
-# 2. CONEXIÓN SEGURA A FIREBASE FIRESTORE
+# 2. CONEXIÓN BLINDADA A FIREBASE FIRESTORE
 @st.cache_resource
 def iniciar_firebase():
     if not firebase_admin._apps:
-        # Intento A: Leer credenciales desde Streamlit Secrets (Nube)
+        cred_dict = None
+
+        # Opción A: Credenciales en Streamlit Cloud Secrets
         if "firebase" in st.secrets:
-            cred_dict = dict(st.secrets["firebase"])
-            cred = credentials.Certificate(cred_dict)
-            firebase_admin.initialize_app(cred)
-        # Intento B: Leer archivo local si se ejecuta en máquina local
-        else:
-            cred = credentials.Certificate("firebase_key.json")
-            firebase_admin.initialize_app(cred)
+            raw_secret = st.secrets["firebase"]
+            # Si se guardó como texto/cadena JSON, usamos json.loads
+            if isinstance(raw_secret, str):
+                cred_dict = json.loads(raw_secret)
+            # Si se guardó como tabla TOML, usamos dict
+            else:
+                cred_dict = dict(raw_secret)
+
+        # Opción B: Si las claves se pegaron directamente en la raíz de Secrets
+        elif "type" in st.secrets and st.secrets["type"] == "service_account":
+            cred_dict = dict(st.secrets)
+
+        # Opción C: Archivo físico local (para pruebas en la computadora)
+        elif os.path.exists("firebase_key.json"):
+            with open("firebase_key.json", "r", encoding="utf-8") as f:
+                cred_dict = json.load(f)
+
+        if not cred_dict:
+            raise ValueError("No se encontraron credenciales válidas en st.secrets ni en firebase_key.json")
+
+        # Corrección obligatoria de saltos de línea en la llave privada
+        if "private_key" in cred_dict and isinstance(cred_dict["private_key"], str):
+            cred_dict["private_key"] = cred_dict["private_key"].replace("\\n", "\n")
+
+        cred = credentials.Certificate(cred_dict)
+        firebase_admin.initialize_app(cred)
+
     return firestore.client()
 
+# Intentamos conectar a la base de datos
 try:
     db = iniciar_firebase()
 except Exception as e:
@@ -42,7 +66,7 @@ def formulario_login():
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
         st.markdown("<h2 style='text-align: center; color: #FFA500;'>🔒 Acceso Restringido - HaypuntoLive</h2>", unsafe_allow_html=True)
-        st.markdown("<p style='text-align: center; color: #888;'>Ingrese sus credenciales corporativas autorizadas.</p>", unsafe_allow_html=True)
+        st.markdown("<p style='text-align: center; color: #888;'>Ingrese sus credenciales autorizadas.</p>", unsafe_allow_html=True)
         
         with st.form("form_login"):
             usuario = st.text_input("Usuario")
@@ -57,7 +81,7 @@ def formulario_login():
                 else:
                     st.error("Credenciales incorrectas. Verifique e intente nuevamente.")
 
-# Si no ha iniciado sesión, mostramos la pantalla de login y detenemos el resto
+# Si no está autenticado, mostramos login y detenemos ejecución
 if not st.session_state.autenticado:
     formulario_login()
     st.stop()
@@ -66,7 +90,7 @@ if not st.session_state.autenticado:
 # PANEL PRINCIPAL (USUARIO AUTENTICADO)
 # ==============================================================================
 
-# Encabezado Superior
+# Encabezado
 col_header, col_logout = st.columns([8, 2])
 with col_header:
     st.title("📡 HaypuntoLive - Panel Maestro")
@@ -78,7 +102,7 @@ with col_logout:
 
 st.divider()
 
-# Menú por Pestañas
+# Pestañas del Sistema
 tab_kpis, tab_busqueda, tab_campanas = st.tabs([
     "📊 Indicadores y Métricas",
     "🔍 Consulta por Serial / RIF",
@@ -138,7 +162,7 @@ with tab_busqueda:
 # ------------------------------------------------------------------------------
 with tab_campanas:
     st.subheader("📢 Centro de Comunicados y Campañas de Mercadeo")
-    st.info("💡 **Regla de oro:** Estas alertas solo serán vistas por clientes con estatus **Solvente**. Los terminales con deuda siempre verán su cobro correspondiente.")
+    st.info("💡 **Regla de negocio:** Las campañas solo serán mostradas a clientes con estatus **Solvente**. Los clientes con saldo pendiente siempre recibirán su aviso de cobranza.")
 
     subtab_global, subtab_individual = st.tabs([
         "🎄 Campaña Global (Toda la Flota)",
