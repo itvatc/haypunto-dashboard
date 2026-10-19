@@ -14,7 +14,15 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
-# 2. CONEXIÓN BLINDADA A FIREBASE FIRESTORE
+# 2. TABLA CORPORATIVA DE USUARIOS AUTORIZADOS
+USUARIOS_AUTORIZADOS = {
+    "admin": "haypunto2026",
+    "jtovar": "jtovar2026*",
+    "cobranza": "cobranza2026",
+    "coordinador": "pos2026"
+}
+
+# 3. CONEXIÓN BLINDADA A FIREBASE FIRESTORE
 @st.cache_resource
 def iniciar_firebase():
     if not firebase_admin._apps:
@@ -23,10 +31,8 @@ def iniciar_firebase():
         # Opción A: Credenciales en Streamlit Cloud Secrets
         if "firebase" in st.secrets:
             raw_secret = st.secrets["firebase"]
-            # Si se guardó como texto/cadena JSON, usamos json.loads
             if isinstance(raw_secret, str):
                 cred_dict = json.loads(raw_secret)
-            # Si se guardó como tabla TOML, usamos dict
             else:
                 cred_dict = dict(raw_secret)
 
@@ -34,7 +40,7 @@ def iniciar_firebase():
         elif "type" in st.secrets and st.secrets["type"] == "service_account":
             cred_dict = dict(st.secrets)
 
-        # Opción C: Archivo físico local (para pruebas en la computadora)
+        # Opción C: Archivo físico local (pruebas locales)
         elif os.path.exists("firebase_key.json"):
             with open("firebase_key.json", "r", encoding="utf-8") as f:
                 cred_dict = json.load(f)
@@ -51,37 +57,42 @@ def iniciar_firebase():
 
     return firestore.client()
 
-# Intentamos conectar a la base de datos
 try:
     db = iniciar_firebase()
 except Exception as e:
     st.error(f"Error conectando con la base de datos de Firebase: {e}")
     st.stop()
 
-# 3. CONTROL DE SESIÓN (LOGIN PRIVADO)
+# 4. CONTROL DE SESIÓN (LOGIN PRIVADO MULTI-USUARIO)
 if "autenticado" not in st.session_state:
     st.session_state.autenticado = False
+if "usuario_activo" not in st.session_state:
+    st.session_state.usuario_activo = ""
 
 def formulario_login():
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
         st.markdown("<h2 style='text-align: center; color: #FFA500;'>🔒 Acceso Restringido - HaypuntoLive</h2>", unsafe_allow_html=True)
-        st.markdown("<p style='text-align: center; color: #888;'>Ingrese sus credenciales autorizadas.</p>", unsafe_allow_html=True)
+        st.markdown("<p style='text-align: center; color: #888;'>Ingrese con su usuario y contraseña autorizados.</p>", unsafe_allow_html=True)
         
         with st.form("form_login"):
-            usuario = st.text_input("Usuario")
-            clave = st.text_input("Contraseña", type="password")
+            usuario_input = st.text_input("Usuario")
+            clave_input = st.text_input("Contraseña", type="password")
             btn_entrar = st.form_submit_button("Iniciar Sesión", use_container_width=True)
 
             if btn_entrar:
-                if usuario == "gerencia" and clave == "cobranzas2026":
+                user_limpio = usuario_input.strip().lower()
+                clave_limpia = clave_input.strip()
+
+                # Validación contra tu tabla oficial de credenciales
+                if user_limpio in USUARIOS_AUTORIZADOS and USUARIOS_AUTORIZADOS[user_limpio] == clave_limpia:
                     st.session_state.autenticado = True
-                    st.success("Acceso concedido. Cargando consola...")
+                    st.session_state.usuario_activo = user_limpio
+                    st.success(f"Acceso concedido. ¡Bienvenido, {user_limpio.capitalize()}!")
                     st.rerun()
                 else:
-                    st.error("Credenciales incorrectas. Verifique e intente nuevamente.")
+                    st.error("Credenciales incorrectas. Verifique su usuario o contraseña.")
 
-# Si no está autenticado, mostramos login y detenemos ejecución
 if not st.session_state.autenticado:
     formulario_login()
     st.stop()
@@ -94,10 +105,11 @@ if not st.session_state.autenticado:
 col_header, col_logout = st.columns([8, 2])
 with col_header:
     st.title("📡 HaypuntoLive - Panel Maestro")
-    st.caption("Monitoreo de Flota POS, Gestión de Notificaciones y Cobranza Postventa")
+    st.caption(f"Sesión activa: **{st.session_state.usuario_activo.upper()}** | Monitoreo de Flota POS y Notificaciones")
 with col_logout:
     if st.button("Cerrar Sesión", use_container_width=True):
         st.session_state.autenticado = False
+        st.session_state.usuario_activo = ""
         st.rerun()
 
 st.divider()
