@@ -63,6 +63,11 @@ def cargar_datos_cartera():
     docs = db.collection("deudas").stream()
     registros = []
     for doc in docs:
+        serial_id = doc.id.strip().upper()
+        # Ignoramos si el ID del documento es una fila de sumatoria del Excel
+        if serial_id in ["TOTAL", "TOTAL:", "SUBTOTAL"]:
+            continue
+            
         d = doc.to_dict()
         d["serial"] = doc.id
         d["monto"] = float(d.get("monto", 0.0) or 0.0)
@@ -71,8 +76,6 @@ def cargar_datos_cartera():
         d["cuotas"] = d.get("cuotas", 0)
         registros.append(d)
     return pd.DataFrame(registros)
-
-@st.cache_data(ttl=60)
 def cargar_historial_notificaciones():
     docs = db.collection("historial_notificaciones").order_by(
         "fecha_hora", direction=firestore.Query.DESCENDING
