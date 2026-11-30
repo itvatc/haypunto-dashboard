@@ -28,19 +28,14 @@ def iniciar_firebase():
     if not firebase_admin._apps:
         cred_dict = None
 
-        # Opción A: Credenciales en Streamlit Cloud Secrets
         if "firebase" in st.secrets:
             raw_secret = st.secrets["firebase"]
             if isinstance(raw_secret, str):
                 cred_dict = json.loads(raw_secret)
             else:
                 cred_dict = dict(raw_secret)
-
-        # Opción B: Si las claves se pegaron directamente en la raíz de Secrets
         elif "type" in st.secrets and st.secrets["type"] == "service_account":
             cred_dict = dict(st.secrets)
-
-        # Opción C: Archivo físico local (pruebas locales)
         elif os.path.exists("firebase_key.json"):
             with open("firebase_key.json", "r", encoding="utf-8") as f:
                 cred_dict = json.load(f)
@@ -48,7 +43,6 @@ def iniciar_firebase():
         if not cred_dict:
             raise ValueError("No se encontraron credenciales válidas en st.secrets ni en firebase_key.json")
 
-        # Corrección obligatoria de saltos de línea en la llave privada
         if "private_key" in cred_dict and isinstance(cred_dict["private_key"], str):
             cred_dict["private_key"] = cred_dict["private_key"].replace("\\n", "\n")
 
@@ -63,7 +57,40 @@ except Exception as e:
     st.error(f"Error conectando con la base de datos de Firebase: {e}")
     st.stop()
 
-# 4. CONTROL DE SESIÓN (LOGIN PRIVADO MULTI-USUARIO)
+# 4. FUNCIONES DE CONSULTA REAL A FIREBASE (CON CACHÉ DE 60 SEGUNDOS)
+@st.cache_data(ttl=60)
+def cargar_datos_cartera():
+    docs = db.collection("deudas").stream()
+    registros = []
+    for doc in docs:
+        d = doc.to_dict()
+        d["serial"] = doc.id
+        d["monto"] = float(d.get("monto", 0.0) or 0.0)
+        d["cliente"] = d.get("cliente", "Sin nombre")
+        d["rif"] = d.get("rif", "---")
+        d["cuotas"] = d.get("cuotas", 0)
+        registros.append(d)
+    return pd.DataFrame(registros)
+
+@st.cache_data(ttl=60)
+def cargar_historial_notificaciones():
+    docs = db.collection("historial_notificaciones").order_by(
+        "fecha_hora", direction=firestore.Query.DESCENDING
+    ).limit(100).stream()
+    historial = []
+    for doc in docs:
+        h = doc.to_dict()
+        fecha = h.get("fecha_hora")
+        fecha_str = fecha.strftime("%d/%m/%Y %H:%M:%S") if hasattr(fecha, "strftime") else "Reciente"
+        historial.append({
+            "Fecha y Hora": fecha_str,
+            "Serial POS": h.get("serial", "---"),
+            "RIF": h.get("rif", "---"),
+            "Evento / Notificación": h.get("tipo_notificacion", "---")
+        })
+    return pd.DataFrame(historial)
+
+# 5. CONTROL DE SESIÓN (LOGIN PRIVADO)
 if "autenticado" not in st.session_state:
     st.session_state.autenticado = False
 if "usuario_activo" not in st.session_state:
@@ -84,11 +111,9 @@ def formulario_login():
                 user_limpio = usuario_input.strip().lower()
                 clave_limpia = clave_input.strip()
 
-                # Validación contra tu tabla oficial de credenciales
                 if user_limpio in USUARIOS_AUTORIZADOS and USUARIOS_AUTORIZADOS[user_limpio] == clave_limpia:
                     st.session_state.autenticado = True
                     st.session_state.usuario_activo = user_limpio
-                    st.success(f"Acceso concedido. ¡Bienvenido, {user_limpio.capitalize()}!")
                     st.rerun()
                 else:
                     st.error("Credenciales incorrectas. Verifique su usuario o contraseña.")
@@ -101,11 +126,14 @@ if not st.session_state.autenticado:
 # PANEL PRINCIPAL (USUARIO AUTENTICADO)
 # ==============================================================================
 
-# Encabezado
-col_header, col_logout = st.columns([8, 2])
+col_header, col_refresh, col_logout = st.columns([6, 2, 2])
 with col_header:
     st.title("📡 HaypuntoLive - Panel Maestro")
     st.caption(f"Sesión activa: **{st.session_state.usuario_activo.upper()}** | Monitoreo de Flota POS y Notificaciones")
+with col_refresh:
+    if st.button("🔄 Actualizar Datos", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
 with col_logout:
     if st.button("Cerrar Sesión", use_container_width=True):
         st.session_state.autenticado = False
@@ -114,7 +142,6 @@ with col_logout:
 
 st.divider()
 
-# Pestañas del Sistema
 tab_kpis, tab_busqueda, tab_campanas = st.tabs([
     "📊 Indicadores y Métricas",
     "🔍 Consulta por Serial / RIF",
@@ -122,19 +149,75 @@ tab_kpis, tab_busqueda, tab_campanas = st.tabs([
 ])
 
 # ------------------------------------------------------------------------------
-# PESTAÑA 1: INDICADORES Y MÉTRICAS (KPIs)
+# PESTAÑA 1: INDICADORES Y MÉTRICAS REALES EN VIVO
 # ------------------------------------------------------------------------------
 with tab_kpis:
-    st.subheader("Estado General de la Cartera")
-    st.write("Resumen en tiempo real de los reportes recibidos desde los puntos de venta.")
+    st.subheader("Estado General de la Cartera (Datos en Tiempo Real)")
     
-    col_m1, col_m2, col_m3 = st.columns(3)
-    with col_m1:
-        st.metric(label="Flota de Equipos Activa", value="17.4k+ POS")
-    with col_m2:
-        st.metric(label="Tasa de Solventes", value="92.4%", delta="Refuerzo Positivo")
-    with col_m3:
-        st.metric(label="Casos en Alerta (> $120)", value="184", delta="-12 este mes", delta_color="inverse")
+    with st.spinner("Sincronizando registros desde Firebase..."):
+        df_cartera = cargar_datos_cartera()
+        df_historial = cargar_historial_notificaciones()
+
+    if not df_cartera.empty:
+        total_registrados = len(df_cartera)
+        solventes_bd = len(df_cartera[df_cartera["monto"] <= 0])
+        deuda_leve = len(df_cartera[(df_cartera["monto"] > 0) & (df_cartera["monto"] <= 120)])
+        deuda_grave = len(df_cartera[df_cartera["monto"] > 120])
+        monto_total_usd = df_cartera["monto"].sum()
+
+        # Tarjetas Ejecutivas Reales
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Deuda Total en Cartera", f"USD ${monto_total_usd:,.2f}")
+        c2.metric("Deuda Leve (≤ $120)", f"{deuda_leve:,} POS", delta="Aviso preventivo", delta_color="off")
+        c3.metric("Alerta Grave (> $120)", f"{deuda_grave:,} POS", delta="Riesgo suspensión", delta_color="inverse")
+        c4.metric("Solventes en BD", f"{solventes_bd:,} POS", delta="Al día 🟢")
+
+        st.divider()
+
+        # Gráfica de distribución y Tabla de Top Deudores
+        col_graf, col_top = st.columns([1, 1])
+
+        with col_graf:
+            st.markdown("#### Distribución de Estatus en Base de Datos")
+            df_chart = pd.DataFrame({
+                "Categoría": ["Solventes ($0)", "Cuota Pendiente (≤ $120)", "Mora Grave (> $120)"],
+                "Cantidad de POS": [solventes_bd, deuda_leve, deuda_grave]
+            }).set_index("Categoría")
+            st.bar_chart(df_chart, color="#FFA500")
+
+        with col_top:
+            st.markdown("#### Top 10 Comercios con Mayor Saldo Pendiente")
+            df_deudores = df_cartera[df_cartera["monto"] > 0].sort_values(by="monto", ascending=False).head(10)
+            if not df_deudores.empty:
+                st.dataframe(
+                    df_deudores[["serial", "cliente", "rif", "cuotas", "monto"]].rename(
+                        columns={"serial": "Serial", "cliente": "Comercio", "rif": "RIF", "cuotas": "Cuotas", "monto": "Deuda (USD)"}
+                    ),
+                    use_container_width=True,
+                    hide_index=True
+                )
+            else:
+                st.success("¡No hay comercios con deuda pendiente!")
+
+        # Descarga rápida de reporte Excel/CSV
+        csv_cartera = df_cartera.to_csv(index=False).encode("utf-8")
+        st.download_button(
+            label="📥 Descargar Reporte Completo de Cartera (CSV)",
+            data=csv_cartera,
+            file_name=f"cartera_haypunto_{datetime.now().strftime('%Y%m%d')}.csv",
+            mime="text/csv"
+        )
+    else:
+        st.info("Aún no hay registros cargados en la colección 'deudas' de Firebase.")
+
+    st.divider()
+
+    # Auditoría en tiempo real de los reportes que envían los POS desde la calle
+    st.markdown("#### 📡 Últimas Notificaciones y Verificaciones Reportadas por los POS")
+    if not df_historial.empty:
+        st.dataframe(df_historial, use_container_width=True, hide_index=True)
+    else:
+        st.caption("No hay registros recientes en el historial de notificaciones.")
 
 # ------------------------------------------------------------------------------
 # PESTAÑA 2: CONSULTA POR SERIAL O RIF
@@ -150,9 +233,10 @@ with tab_busqueda:
             doc_ref = db.collection("deudas").document(serial_buscado).get()
             if doc_ref.exists:
                 datos = doc_ref.to_dict()
-                monto = datos.get("monto", 0.0)
+                monto = float(datos.get("monto", 0.0) or 0.0)
                 rif = datos.get("rif", "---")
                 cliente = datos.get("cliente", "---")
+                campana_act = datos.get("campana_activa", False)
 
                 st.success(f"Dispositivo Encontrado: {serial_buscado}")
                 col_d1, col_d2, col_d3 = st.columns(3)
@@ -162,12 +246,14 @@ with tab_busqueda:
 
                 if monto <= 0.0:
                     st.info("🟢 Estatus: SOLVENTE (Servicio al día)")
+                    if campana_act:
+                        st.caption(f"📢 Campaña asignada: **{datos.get('campana_titulo', '')}** — {datos.get('campana_mensaje', '')}")
                 elif monto <= 120.0:
                     st.warning("⚠️ Estatus: CUOTA PENDIENTE (Advertencia Estándar)")
                 else:
                     st.error("🚨 Estatus: ATENCIÓN REQUERIDA (Riesgo de Suspensión)")
             else:
-                st.info(f"El serial {serial_buscado} no registra deuda pendiente en la base de datos.")
+                st.info(f"El serial {serial_buscado} no registra deuda pendiente en la base de datos (Estatus Solvente).")
 
 # ------------------------------------------------------------------------------
 # PESTAÑA 3: GESTIÓN DE CAMPAÑAS Y COMUNICADOS
@@ -181,7 +267,6 @@ with tab_campanas:
         "🎯 Campaña Dirigida a un Serial"
     ])
 
-    # 1. Comunicado Global (Navidad / Feriados)
     with subtab_global:
         ref_global = db.collection("configuracion").document("anuncio_global")
         doc_global = ref_global.get()
@@ -217,7 +302,6 @@ with tab_campanas:
             st.warning("⚠️ Campaña desactivada. La flota vuelve a su mensaje institucional.")
             st.rerun()
 
-    # 2. Campaña Dirigida a un Serial Específico
     with subtab_individual:
         with st.form("form_individual"):
             serial_ind = st.text_input("Serial del POS (ej: NDB300004370)").strip().upper()
