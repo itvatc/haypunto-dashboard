@@ -5,6 +5,7 @@ from firebase_admin import credentials, firestore
 from datetime import datetime
 import json
 import os
+import io
 
 # 1. CONFIGURACIÓN DE PÁGINA STREAMLIT
 st.set_page_config(
@@ -57,17 +58,17 @@ except Exception as e:
     st.error(f"Error conectando con la base de datos de Firebase: {e}")
     st.stop()
 
-# 4. FUNCIONES DE CONSULTA REAL A FIREBASE (CON CACHÉ DE 60 SEGUNDOS)
+# 4. FUNCIONES DE CONSULTA REAL A FIREBASE (FILTRANDO FILAS 'TOTAL')
 @st.cache_data(ttl=60)
 def cargar_datos_cartera():
     docs = db.collection("deudas").stream()
     registros = []
     for doc in docs:
         serial_id = doc.id.strip().upper()
-        # Ignoramos si el ID del documento es una fila de sumatoria del Excel
+        # Ignoramos filas de sumatoria que vienen del Excel de cobranzas
         if serial_id in ["TOTAL", "TOTAL:", "SUBTOTAL"]:
             continue
-            
+
         d = doc.to_dict()
         d["serial"] = doc.id
         d["monto"] = float(d.get("monto", 0.0) or 0.0)
@@ -76,10 +77,10 @@ def cargar_datos_cartera():
         d["cuotas"] = d.get("cuotas", 0)
         registros.append(d)
     return pd.DataFrame(registros)
+
+@st.cache_data(ttl=60)
 def cargar_historial_notificaciones():
-    docs = db.collection("historial_notificaciones").order_by(
-        "fecha_hora", direction=firestore.Query.DESCENDING
-    ).limit(100).stream()
+    docs = db.collection("historial_notificaciones").limit(100).stream()
     historial = []
     for doc in docs:
         h = doc.to_dict()
@@ -132,7 +133,7 @@ if not st.session_state.autenticado:
 col_header, col_refresh, col_logout = st.columns([6, 2, 2])
 with col_header:
     st.title("📡 HaypuntoLive - Panel Maestro")
-    st.caption(f"Sesión activa: **{st.session_state.usuario_activo.upper()}** | Monitoreo de Flota POS y Notificaciones")
+    st.caption(f"Sesión activa: **{st.session_state.usuario_activo.upper()}** | Monitoreo de Cartera Vencida y Campañas POS")
 with col_refresh:
     if st.button("🔄 Actualizar Datos", use_container_width=True):
         st.cache_data.clear()
@@ -146,87 +147,83 @@ with col_logout:
 st.divider()
 
 tab_kpis, tab_busqueda, tab_campanas = st.tabs([
-    "📊 Indicadores y Métricas",
-    "🔍 Consulta por Serial / RIF",
+    "📊 Indicadores de Deuda",
+    "🔍 Consulta por Serial",
     "📢 Campañas y Comunicados"
 ])
 
 # ------------------------------------------------------------------------------
-# PESTAÑA 1: INDICADORES Y MÉTRICAS REALES EN VIVO
+# PESTAÑA 1: INDICADORES DE CARTERA MOROSA (SIN BARRA IRREAL DE SOLVENTES)
 # ------------------------------------------------------------------------------
 with tab_kpis:
-    st.subheader("Estado General de la Cartera (Datos en Tiempo Real)")
+    st.subheader("Estado General de la Cartera con Deuda")
     
     with st.spinner("Sincronizando registros desde Firebase..."):
         df_cartera = cargar_datos_cartera()
         df_historial = cargar_historial_notificaciones()
 
     if not df_cartera.empty:
-        total_registrados = len(df_cartera)
-        solventes_bd = len(df_cartera[df_cartera["monto"] <= 0])
-        deuda_leve = len(df_cartera[(df_cartera["monto"] > 0) & (df_cartera["monto"] <= 120)])
-        deuda_grave = len(df_cartera[df_cartera["monto"] > 120])
-        monto_total_usd = df_cartera["monto"].sum()
+        # Filtramos estrictamente los equipos que poseen deuda activa (> $0)
+        df_morosos = df_cartera[df_cartera["monto"] > 0]
+        total_morosos = len(df_morosos)
+        deuda_leve = len(df_morosos[df_morosos["monto"] <= 120])
+        deuda_grave = len(df_morosos[df_morosos["monto"] > 120])
+        monto_total_usd = df_morosos["monto"].sum()
 
-        # Tarjetas Ejecutivas Reales
+        # Tarjetas Ejecutivas enfocadas 100% en Cobranzas
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Deuda Total en Cartera", f"USD ${monto_total_usd:,.2f}")
-        c2.metric("Deuda Leve (≤ $120)", f"{deuda_leve:,} POS", delta="Aviso preventivo", delta_color="off")
-        c3.metric("Alerta Grave (> $120)", f"{deuda_grave:,} POS", delta="Riesgo suspensión", delta_color="inverse")
-        c4.metric("Solventes en BD", f"{solventes_bd:,} POS", delta="Al día 🟢")
+        c1.metric("Deuda Total por Cobrar", f"USD ${monto_total_usd:,.2f}")
+        c2.metric("Total POS con Deuda", f"{total_morosos:,} POS")
+        c3.metric("Deuda Preventiva (≤ $120)", f"{deuda_leve:,} POS", delta="1 a 3 cuotas", delta_color="off")
+        c4.metric("Mora Grave (> $120)", f"{deuda_grave:,} POS", delta="Riesgo suspensión", delta_color="inverse")
 
         st.divider()
 
-        # Gráfica de distribución y Tabla de Top Deudores
         col_graf, col_top = st.columns([1, 1])
 
         with col_graf:
-            st.markdown("#### Distribución de Estatus en Base de Datos")
+            st.markdown("#### Distribución de Cartera Morosa")
             df_chart = pd.DataFrame({
-                "Categoría": ["Solventes ($0)", "Cuota Pendiente (≤ $120)", "Mora Grave (> $120)"],
-                "Cantidad de POS": [solventes_bd, deuda_leve, deuda_grave]
-            }).set_index("Categoría")
+                "Tramo de Deuda": ["Cuota Pendiente (≤ $120)", "Mora Grave (> $120)"],
+                "Cantidad de POS": [deuda_leve, deuda_grave]
+            }).set_index("Tramo de Deuda")
             st.bar_chart(df_chart, color="#FFA500")
 
         with col_top:
             st.markdown("#### Top 10 Comercios con Mayor Saldo Pendiente")
-            df_deudores = df_cartera[df_cartera["monto"] > 0].sort_values(by="monto", ascending=False).head(10)
-            if not df_deudores.empty:
+            df_top10 = df_morosos.sort_values(by="monto", ascending=False).head(10)
+            if not df_top10.empty:
                 st.dataframe(
-                    df_deudores[["serial", "cliente", "rif", "cuotas", "monto"]].rename(
+                    df_top10[["serial", "cliente", "rif", "cuotas", "monto"]].rename(
                         columns={"serial": "Serial", "cliente": "Comercio", "rif": "RIF", "cuotas": "Cuotas", "monto": "Deuda (USD)"}
                     ),
                     use_container_width=True,
                     hide_index=True
                 )
-            else:
-                st.success("¡No hay comercios con deuda pendiente!")
 
-        # Descarga rápida de reporte Excel/CSV
-        csv_cartera = df_cartera.to_csv(index=False).encode("utf-8")
+        csv_cartera = df_morosos.to_csv(index=False).encode("utf-8")
         st.download_button(
-            label="📥 Descargar Reporte Completo de Cartera (CSV)",
+            label="📥 Descargar Reporte de Deudores (CSV)",
             data=csv_cartera,
-            file_name=f"cartera_haypunto_{datetime.now().strftime('%Y%m%d')}.csv",
+            file_name=f"deudores_haypunto_{datetime.now().strftime('%Y%m%d')}.csv",
             mime="text/csv"
         )
     else:
-        st.info("Aún no hay registros cargados en la colección 'deudas' de Firebase.")
+        st.info("No hay registros de deuda cargados actualmente en Firebase.")
 
     st.divider()
 
-    # Auditoría en tiempo real de los reportes que envían los POS desde la calle
-    st.markdown("#### 📡 Últimas Notificaciones y Verificaciones Reportadas por los POS")
+    st.markdown("#### 📡 Últimas Confirmaciones Recibidas desde los POS en Calle")
     if not df_historial.empty:
         st.dataframe(df_historial, use_container_width=True, hide_index=True)
     else:
-        st.caption("No hay registros recientes en el historial de notificaciones.")
+        st.caption("Aún no hay eventos recientes registrados en el historial.")
 
 # ------------------------------------------------------------------------------
-# PESTAÑA 2: CONSULTA POR SERIAL O RIF
+# PESTAÑA 2: CONSULTA POR SERIAL
 # ------------------------------------------------------------------------------
 with tab_busqueda:
-    st.subheader("Buscar Estatus de un Equipo en Específico")
+    st.subheader("Verificar Estatus de un Terminal Específico")
     serial_buscado = st.text_input("Ingrese el Serial del Hardware (ej: NDB300004370):").strip().upper()
 
     if st.button("Buscar en Firebase", use_container_width=True):
@@ -241,50 +238,53 @@ with tab_busqueda:
                 cliente = datos.get("cliente", "---")
                 campana_act = datos.get("campana_activa", False)
 
-                st.success(f"Dispositivo Encontrado: {serial_buscado}")
+                st.success(f"Registro Encontrado: {serial_buscado}")
                 col_d1, col_d2, col_d3 = st.columns(3)
                 col_d1.write(f"**Cliente:** {cliente}")
                 col_d2.write(f"**RIF:** {rif}")
                 col_d3.write(f"**Monto Pendiente:** USD {monto:.2f}")
 
                 if monto <= 0.0:
-                    st.info("🟢 Estatus: SOLVENTE (Servicio al día)")
+                    st.info("🟢 Estatus: SOLVENTE (Habilitado para recibir campañas)")
                     if campana_act:
-                        st.caption(f"📢 Campaña asignada: **{datos.get('campana_titulo', '')}** — {datos.get('campana_mensaje', '')}")
+                        st.caption(f"📢 Campaña activa asignada: **{datos.get('campana_titulo', '')}** — {datos.get('campana_mensaje', '')}")
                 elif monto <= 120.0:
-                    st.warning("⚠️ Estatus: CUOTA PENDIENTE (Advertencia Estándar)")
+                    st.warning("⚠️ Estatus: CUOTA PENDIENTE (Campañas bloqueadas por deuda)")
                 else:
-                    st.error("🚨 Estatus: ATENCIÓN REQUERIDA (Riesgo de Suspensión)")
+                    st.error("🚨 Estatus: ATENCIÓN REQUERIDA (Campañas bloqueadas por mora grave)")
             else:
-                st.info(f"El serial {serial_buscado} no registra deuda pendiente en la base de datos (Estatus Solvente).")
+                st.info(f"🟢 El serial **{serial_buscado}** NO aparece en el reporte de deudas. El POS operará como **SOLVENTE** y recibirá cualquier campaña global activa.")
 
 # ------------------------------------------------------------------------------
-# PESTAÑA 3: GESTIÓN DE CAMPAÑAS Y COMUNICADOS
+# PESTAÑA 3: CENTRO DE CAMPAÑAS (GLOBAL + EXCEL POR LOTES + SERIAL ÚNICO)
 # ------------------------------------------------------------------------------
 with tab_campanas:
     st.subheader("📢 Centro de Comunicados y Campañas de Mercadeo")
-    st.info("💡 **Regla de negocio:** Las campañas solo serán mostradas a clientes con estatus **Solvente**. Los clientes con saldo pendiente siempre recibirán su aviso de cobranza.")
+    st.info("💡 **Recuerda cómo opera el filtro automático:** Si un POS tiene deuda (`monto > 0`), ignorará cualquier campaña y mostrará su cobro. Si está solvente, mostrará la campaña **una sola vez**.")
 
-    subtab_global, subtab_individual = st.tabs([
-        "🎄 Campaña Global (Toda la Flota)",
-        "🎯 Campaña Dirigida a un Serial"
+    subtab_global, subtab_excel, subtab_individual = st.tabs([
+        "🎄 1. Masiva Global (Sin Archivo)",
+        "📁 2. Lote por Excel / CSV (Varios Seriales)",
+        "🎯 3. Un Solo Serial"
     ])
 
+    # MODALIDAD 1: GLOBAL PARA TODA LA FLOTA
     with subtab_global:
+        st.markdown("##### Enviar a TODOS los POS solventes del país (No requiere subir seriales)")
         ref_global = db.collection("configuracion").document("anuncio_global")
         doc_global = ref_global.get()
         datos_global = doc_global.to_dict() if doc_global.exists else {}
         activo_actual = datos_global.get("activo", False)
 
-        st.markdown(f"**Estado actual en la flota:** {'🟢 ACTIVO' if activo_actual else '⚪ INACTIVO'}")
+        st.write(f"**Estatus actual del anuncio nacional:** {'🟢 ACTIVO EN CALLE' if activo_actual else '⚪ APAGADO'}")
 
         with st.form("form_global"):
             tit_g = st.text_input("Título de la Campaña", value=datos_global.get("titulo", "¡Feliz Navidad de parte de HayPunto! 🎄"))
             msg_g = st.text_area("Contenido del Mensaje", value=datos_global.get("mensaje", "Queremos desearle unas felices fiestas. Agradecemos su lealtad y compromiso. ¡Seguimos creciendo juntos!"))
             
             c1, c2 = st.columns(2)
-            btn_act = c1.form_submit_button("🚀 Activar para Todos los Solventes", use_container_width=True)
-            btn_des = c2.form_submit_button("🛑 Desactivar Campaña", use_container_width=True)
+            btn_act = c1.form_submit_button("🚀 Activar para Toda la Flota Solvente", use_container_width=True)
+            btn_des = c2.form_submit_button("🛑 Apagar Anuncio Global", use_container_width=True)
 
         if btn_act:
             if tit_g and msg_g:
@@ -295,17 +295,85 @@ with tab_campanas:
                     "tipo": "GLOBAL",
                     "fecha_actualizacion": datetime.now()
                 })
-                st.success("✅ ¡Campaña global activada con éxito!")
+                st.success("✅ ¡Campaña global encendida! Todo POS solvente la recibirá una sola vez.")
                 st.rerun()
             else:
                 st.error("Por favor completa el título y mensaje.")
 
         if btn_des:
             ref_global.set({"activo": False}, merge=True)
-            st.warning("⚠️ Campaña desactivada. La flota vuelve a su mensaje institucional.")
+            st.warning("⚠️ Campaña global apagada.")
             st.rerun()
 
+    # MODALIDAD 2: LOTE ESPECÍFICO SUBIENDO ARCHIVO EXCEL O CSV
+    with subtab_excel:
+        st.markdown("##### Enviar Bienvenidas o Promos a una lista específica de Seriales")
+        st.write("Sube un archivo Excel (`.xlsx`) o `.csv` que tenga las columnas: **`Serial`**, **`Titulo`** y **`Mensaje`**.")
+
+        # Botón práctico para descargar plantilla de ejemplo en CSV
+        plantilla_csv = "Serial,Titulo,Mensaje\nNDB300004370,¡Bienvenido a HayPunto! 🎉,Estimado comercio gracias por preferirnos. Revise su correo para ver su plan postventa.\n"
+        st.download_button(
+            label="📄 Descargar Plantilla de Ejemplo (CSV)",
+            data=plantilla_csv.encode("utf-8"),
+            file_name="Plantilla_Campana_Seriales.csv",
+            mime="text/csv"
+        )
+
+        archivo_lote = st.file_uploader("Arrastra aquí tu archivo con los seriales", type=["xlsx", "xls", "csv"])
+
+        if archivo_lote is not None:
+            try:
+                if archivo_lote.name.endswith(".csv"):
+                    df_lote = pd.read_csv(archivo_lote)
+                else:
+                    df_lote = pd.read_excel(archivo_lote)
+
+                # Normalizamos nombres de columnas quitando espacios
+                df_lote.columns = [c.strip().capitalize() for c in df_lote.columns]
+                st.write(f"Vista previa ({len(df_lote)} equipos detectados):")
+                st.dataframe(df_lote.head(5), use_container_width=True, hide_index=True)
+
+                if st.button("📤 Programar Campaña para estos Seriales", use_container_width=True):
+                    if "Serial" not in df_lote.columns or "Mensaje" not in df_lote.columns:
+                        st.error("❌ El archivo debe contener al menos las columnas 'Serial' y 'Mensaje'.")
+                    else:
+                        batch = db.batch()
+                        cont_lote = 0
+                        enviados = 0
+
+                        with st.spinner("Cargando mensajes en Firebase..."):
+                            for _, fila in df_lote.iterrows():
+                                ser = str(fila.get("Serial", "")).strip().upper()
+                                tit = str(fila.get("Titulo", "Comunicado HayPunto 🎉")).strip()
+                                msg = str(fila.get("Mensaje", "")).strip()
+
+                                if ser and ser != "NAN" and msg and msg != "NAN":
+                                    ref_doc = db.collection("deudas").document(ser)
+                                    # Usamos merge=True: si el serial tenía deuda, NO borra su deuda; si no existía, lo crea con campaña activa
+                                    batch.set(ref_doc, {
+                                        "campana_activa": True,
+                                        "campana_titulo": tit,
+                                        "campana_mensaje": msg,
+                                        "fecha_campana": datetime.now()
+                                    }, merge=True)
+                                    cont_lote += 1
+                                    enviados += 1
+
+                                    if cont_lote == 400:
+                                        batch.commit()
+                                        batch = db.batch()
+                                        cont_lote = 0
+
+                            if cont_lote > 0:
+                                batch.commit()
+
+                        st.success(f"🎉 ¡Listo! Se programó la campaña para **{enviados} terminales**. Los que estén solventes la verán al instante.")
+            except Exception as e:
+                st.error(f"Error leyendo el archivo: {e}. Si subiste un .xlsx, asegúrate de tener 'openpyxl' en requirements.txt o súbelo como .csv")
+
+    # MODALIDAD 3: UN SOLO SERIAL RÁPIDO
     with subtab_individual:
+        st.markdown("##### Enviar Mensaje Directo a 1 Solo Terminal")
         with st.form("form_individual"):
             serial_ind = st.text_input("Serial del POS (ej: NDB300004370)").strip().upper()
             tit_ind = st.text_input("Título", value="¡Bienvenido a HayPunto! 🎉")
@@ -319,9 +387,9 @@ with tab_campanas:
                     "campana_activa": True,
                     "campana_titulo": tit_ind,
                     "campana_mensaje": msg_ind,
-                    "campana_tipo": "BIENVENIDA",
+                    "campana_tipo": "INDIVIDUAL",
                     "fecha_campana": datetime.now()
                 }, merge=True)
-                st.success(f"✅ Campaña programada exitosamente para el serial {serial_ind}.")
+                st.success(f"✅ Campaña programada exitosamente para el serial **{serial_ind}**.")
             else:
                 st.error("Debes completar el serial y el mensaje.")
