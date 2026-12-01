@@ -305,43 +305,61 @@ with tab_campanas:
             st.warning("⚠️ Campaña global apagada.")
             st.rerun()
 
-    # MODALIDAD 2: LOTE ESPECÍFICO SUBIENDO ARCHIVO EXCEL O CSV
+   # MODALIDAD 2: LOTE ESPECÍFICO SUBIENDO ARCHIVO EXCEL O CSV
     with subtab_excel:
         st.markdown("##### Enviar Bienvenidas o Promos a una lista específica de Seriales")
-        st.write("Sube un archivo Excel (`.xlsx`) o `.csv` que tenga las columnas: **`Serial`**, **`Titulo`** y **`Mensaje`**.")
+        st.write("Descarga la plantilla oficial en Excel, llena tus seriales ordenadamente por columnas y vuelve a subirla aquí:")
 
-        # Botón práctico para descargar plantilla de ejemplo en CSV
-        plantilla_csv = "Serial,Titulo,Mensaje\nNDB300004370,¡Bienvenido a HayPunto! 🎉,Estimado comercio gracias por preferirnos. Revise su correo para ver su plan postventa.\n"
+        # 1. Creamos un archivo Excel (.xlsx) real en memoria con columnas separadas y emojis intactos
+        df_plantilla = pd.DataFrame({
+            "Serial": ["NDB300004370", "17326WL2689001"],
+            "Titulo": ["¡Bienvenido a HayPunto! 🎉", "Aviso Especial ⭐"],
+            "Mensaje": [
+                "Estimado comercio, gracias por preferirnos. Revise su correo para ver su plan postventa.",
+                "Queremos agradecerle por mantenerse al día con su servicio postventa."
+            ]
+        })
+
+        buffer_excel = io.BytesIO()
+        with pd.ExcelWriter(buffer_excel, engine="openpyxl") as writer:
+            df_plantilla.to_excel(writer, index=False, sheet_name="Campanas")
+
         st.download_button(
-            label="📄 Descargar Plantilla de Ejemplo (CSV)",
-            data=plantilla_csv.encode("utf-8"),
-            file_name="Plantilla_Campana_Seriales.csv",
-            mime="text/csv"
+            label="📥 Descargar Plantilla Ordenada en Excel (.xlsx)",
+            data=buffer_excel.getvalue(),
+            file_name="Plantilla_Campana_Seriales.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         )
 
-        archivo_lote = st.file_uploader("Arrastra aquí tu archivo con los seriales", type=["xlsx", "xls", "csv"])
+        # 2. Casilla para subir el archivo ya lleno
+        archivo_lote = st.file_uploader("Arrastra aquí tu archivo Excel (.xlsx) con los seriales", type=["xlsx", "xls", "csv"])
 
         if archivo_lote is not None:
             try:
                 if archivo_lote.name.endswith(".csv"):
-                    df_lote = pd.read_csv(archivo_lote)
+                    # sep=None detecta automáticamente si el CSV viene con coma (,) o punto y coma (;)
+                    df_lote = pd.read_csv(archivo_lote, sep=None, engine="python", encoding="utf-8-sig")
                 else:
                     df_lote = pd.read_excel(archivo_lote)
 
-                # Normalizamos nombres de columnas quitando espacios
-                df_lote.columns = [c.strip().capitalize() for c in df_lote.columns]
-                st.write(f"Vista previa ({len(df_lote)} equipos detectados):")
+                # Limpiamos espacios y estandarizamos nombres de columnas (ej. "Titulo" o "Título")
+                df_lote.columns = [
+                    c.strip().capitalize().replace("í", "i").replace("Í", "I")
+                    for c in df_lote.columns
+                ]
+                
+                st.write(f"✅ Vista previa ordenada ({len(df_lote)} equipos detectados):")
                 st.dataframe(df_lote.head(5), use_container_width=True, hide_index=True)
 
                 if st.button("📤 Programar Campaña para estos Seriales", use_container_width=True):
                     if "Serial" not in df_lote.columns or "Mensaje" not in df_lote.columns:
-                        st.error("❌ El archivo debe contener al menos las columnas 'Serial' y 'Mensaje'.")
+                        st.error("❌ El archivo debe contener las columnas 'Serial' y 'Mensaje'.")
                     else:
                         batch = db.batch()
                         cont_lote = 0
                         enviados = 0
 
-                        with st.spinner("Cargando mensajes en Firebase..."):
+                        with st.spinner("Sincronizando mensajes con Firebase..."):
                             for _, fila in df_lote.iterrows():
                                 ser = str(fila.get("Serial", "")).strip().upper()
                                 tit = str(fila.get("Titulo", "Comunicado HayPunto 🎉")).strip()
@@ -349,7 +367,7 @@ with tab_campanas:
 
                                 if ser and ser != "NAN" and msg and msg != "NAN":
                                     ref_doc = db.collection("deudas").document(ser)
-                                    # Usamos merge=True: si el serial tenía deuda, NO borra su deuda; si no existía, lo crea con campaña activa
+                                    # merge=True respeta la deuda existente si el comercio debe dinero
                                     batch.set(ref_doc, {
                                         "campana_activa": True,
                                         "campana_titulo": tit,
@@ -367,9 +385,9 @@ with tab_campanas:
                             if cont_lote > 0:
                                 batch.commit()
 
-                        st.success(f"🎉 ¡Listo! Se programó la campaña para **{enviados} terminales**. Los que estén solventes la verán al instante.")
+                        st.success(f"🎉 ¡Listo! Se programó la campaña para **{enviados} terminales**. Los que estén solventes la recibirán una sola vez.")
             except Exception as e:
-                st.error(f"Error leyendo el archivo: {e}. Si subiste un .xlsx, asegúrate de tener 'openpyxl' en requirements.txt o súbelo como .csv")
+                st.error(f"Error procesando el archivo: {e}")
 
     # MODALIDAD 3: UN SOLO SERIAL RÁPIDO
     with subtab_individual:
