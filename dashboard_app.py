@@ -8,7 +8,9 @@ import json
 import os
 import io
 
+# ==============================================================================
 # 1. CONFIGURACIÓN DE PÁGINA STREAMLIT
+# ==============================================================================
 st.set_page_config(
     page_title="HaypuntoLive - Centro de Control",
     page_icon="📡",
@@ -16,7 +18,9 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
+# ==============================================================================
 # 2. TABLA CORPORATIVA DE USUARIOS AUTORIZADOS
+# ==============================================================================
 USUARIOS_AUTORIZADOS = {
     "admin": "haypunto2026",
     "jtovar": "jtovar2026*",
@@ -24,20 +28,25 @@ USUARIOS_AUTORIZADOS = {
     "coordinador": "pos2026"
 }
 
+# ==============================================================================
 # 3. CONEXIÓN BLINDADA A FIREBASE FIRESTORE
+# ==============================================================================
 @st.cache_resource
 def iniciar_firebase():
     if not firebase_admin._apps:
         cred_dict = None
 
+        # Opción A: Secrets de Streamlit Cloud
         if "firebase" in st.secrets:
             raw_secret = st.secrets["firebase"]
             if isinstance(raw_secret, str):
                 cred_dict = json.loads(raw_secret)
             else:
                 cred_dict = dict(raw_secret)
+        # Opción B: Raíz de Secrets
         elif "type" in st.secrets and st.secrets["type"] == "service_account":
             cred_dict = dict(st.secrets)
+        # Opción C: Archivo local para pruebas en PC
         elif os.path.exists("firebase_key.json"):
             with open("firebase_key.json", "r", encoding="utf-8") as f:
                 cred_dict = json.load(f)
@@ -45,6 +54,7 @@ def iniciar_firebase():
         if not cred_dict:
             raise ValueError("No se encontraron credenciales válidas en st.secrets ni en firebase_key.json")
 
+        # Limpieza obligatoria de saltos de línea en la llave privada
         if "private_key" in cred_dict and isinstance(cred_dict["private_key"], str):
             cred_dict["private_key"] = cred_dict["private_key"].replace("\\n", "\n")
 
@@ -59,14 +69,17 @@ except Exception as e:
     st.error(f"Error conectando con Firebase: {e}")
     st.stop()
 
-# 4. FUNCIONES DE CONSULTA OPTIMIZADAS (CACHÉ DE 6 HORAS = 21600 SEGUNDOS)
+# ==============================================================================
+# 4. FUNCIONES DE DATOS Y MANTENIMIENTO (CON AHORRO DE CUOTA)
+# ==============================================================================
 @st.cache_data(ttl=21600)
 def cargar_datos_cartera():
-    """Lee la cartera completa y la guarda en memoria por 6 horas para ahorrar cuota."""
+    """Lee la cartera y la guarda en caché compartida por 6 horas (21600 seg)."""
     docs = db.collection("deudas").stream()
     registros = []
     for doc in docs:
         serial_id = doc.id.strip().upper()
+        # Filtramos filas basura de sumatoria provenientes de Excel
         if serial_id in ["TOTAL", "TOTAL:", "SUBTOTAL"]:
             continue
 
@@ -81,7 +94,7 @@ def cargar_datos_cartera():
 
 @st.cache_data(ttl=1800)
 def cargar_historial_notificaciones():
-    """Lee solo los últimos 50 eventos (gasta apenas 50 lecturas) y cachea por 30 min."""
+    """Lee solo los últimos 50 eventos y los guarda en caché por 30 minutos."""
     docs = db.collection("historial_notificaciones").limit(50).stream()
     historial = []
     for doc in docs:
@@ -96,7 +109,31 @@ def cargar_historial_notificaciones():
         })
     return pd.DataFrame(historial)
 
-# 5. CONTROL DE SESIÓN Y ESTADO DE CARGA
+def vaciar_coleccion_firestore(nombre_coleccion, limite_seguridad=19000):
+    """
+    Elimina los documentos de una colección en lotes seguros de 400 en 400.
+    Tope de 19,000 para respetar los 20,000 borrados diarios gratuitos de Firebase.
+    """
+    coleccion_ref = db.collection(nombre_coleccion)
+    total_borrados = 0
+
+    while total_borrados < limite_seguridad:
+        docs = list(coleccion_ref.limit(400).stream())
+        if not docs:
+            break  # Ya quedó 100% vacía
+
+        batch = db.batch()
+        for doc in docs:
+            batch.delete(doc.reference)
+            total_borrados += 1
+
+        batch.commit()
+
+    return total_borrados
+
+# ==============================================================================
+# 5. CONTROL DE SESIÓN Y LOGIN PRIVADO
+# ==============================================================================
 if "autenticado" not in st.session_state:
     st.session_state.autenticado = False
 if "usuario_activo" not in st.session_state:
@@ -131,9 +168,8 @@ if not st.session_state.autenticado:
     st.stop()
 
 # ==============================================================================
-# PANEL PRINCIPAL (USUARIO AUTENTICADO)
+# 6. ENCABEZADO Y NAVEGACIÓN PRINCIPAL
 # ==============================================================================
-
 col_header, col_logout = st.columns([8, 2])
 with col_header:
     st.title("📡 HaypuntoLive - Panel Maestro")
@@ -146,7 +182,7 @@ with col_logout:
 
 st.divider()
 
-# Ponemos Campañas y Consulta primero porque gastan solo 1 lectura (ultra ligeras)
+# Ordenadas de más ligera a más pesada para cuidar tus lecturas diarias
 tab_campanas, tab_busqueda, tab_kpis = st.tabs([
     "📢 Campañas y Comunicados",
     "🔍 Consulta por Serial",
@@ -154,7 +190,7 @@ tab_campanas, tab_busqueda, tab_kpis = st.tabs([
 ])
 
 # ------------------------------------------------------------------------------
-# PESTAÑA 1: CENTRO DE CAMPAÑAS (LIGERO Y PROTEGIDO)
+# PESTAÑA 1: CENTRO DE CAMPAÑAS (GLOBAL, EXCEL ORDENADO E INDIVIDUAL)
 # ------------------------------------------------------------------------------
 with tab_campanas:
     st.subheader("📢 Centro de Comunicados y Campañas de Mercadeo")
@@ -166,7 +202,7 @@ with tab_campanas:
         "🎯 3. Un Solo Serial"
     ])
 
-    # MODALIDAD 1: GLOBAL
+    # MODALIDAD 1: GLOBAL PARA TODA LA FLOTA
     with subtab_global:
         st.markdown("##### Enviar a TODOS los POS solventes del país")
         datos_global = {}
@@ -178,7 +214,7 @@ with tab_campanas:
             datos_global = doc_global.to_dict() if doc_global.exists else {}
         except ResourceExhausted:
             cuota_agotada_global = True
-            st.warning("⚠️ Cuota diaria de lecturas gratuitas de Firebase agotada por hoy. Podrás consultar el estatus al renovarse la cuota (o en plan Blaze), pero aún puedes intentar enviar escrituras si tienes margen disponible.")
+            st.warning("⚠️ Cuota diaria de lecturas gratuitas agotada por hoy. Se reinicia a las 4:00 AM (hora Venezuela).")
         except Exception as e:
             st.error(f"Aviso al leer configuración global: {e}")
 
@@ -195,18 +231,21 @@ with tab_campanas:
             btn_des = c2.form_submit_button("🛑 Apagar Anuncio Global", use_container_width=True)
 
         if btn_act:
-            try:
-                db.collection("configuracion").document("anuncio_global").set({
-                    "activo": True,
-                    "titulo": tit_g,
-                    "mensaje": msg_g,
-                    "tipo": "GLOBAL",
-                    "fecha_actualizacion": datetime.now()
-                })
-                st.success("✅ ¡Campaña global encendida!")
-                st.rerun()
-            except Exception as e:
-                st.error(f"No se pudo guardar en Firebase (verifica cuota diaria): {e}")
+            if tit_g and msg_g:
+                try:
+                    db.collection("configuracion").document("anuncio_global").set({
+                        "activo": True,
+                        "titulo": tit_g,
+                        "mensaje": msg_g,
+                        "tipo": "GLOBAL",
+                        "fecha_actualizacion": datetime.now()
+                    })
+                    st.success("✅ ¡Campaña global encendida!")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"No se pudo guardar en Firebase: {e}")
+            else:
+                st.error("Por favor completa el título y el mensaje.")
 
         if btn_des:
             try:
@@ -216,10 +255,10 @@ with tab_campanas:
             except Exception as e:
                 st.error(f"No se pudo actualizar en Firebase: {e}")
 
-    # MODALIDAD 2: LOTE EXCEL (.XLSX ORDENADO)
+    # MODALIDAD 2: LOTE ESPECÍFICO CON PLANTILLA EXCEL (.XLSX) POR COLUMNAS
     with subtab_excel:
         st.markdown("##### Enviar Bienvenidas o Promos a una lista específica de Seriales")
-        st.write("Descarga la plantilla oficial en Excel, llena tus seriales por columnas y vuelve a subirla aquí:")
+        st.write("Descarga la plantilla oficial en Excel, llena tus seriales ordenadamente por columnas y vuelve a subirla aquí:")
 
         df_plantilla = pd.DataFrame({
             "Serial": ["NDB300004370", "17326WL2689001"],
@@ -251,7 +290,7 @@ with tab_campanas:
                     df_lote = pd.read_excel(archivo_lote)
 
                 df_lote.columns = [c.strip().capitalize().replace("í", "i").replace("Í", "I") for c in df_lote.columns]
-                st.write(f"✅ Vista previa ({len(df_lote)} equipos detectados):")
+                st.write(f"✅ Vista previa ordenada ({len(df_lote)} equipos detectados):")
                 st.dataframe(df_lote.head(5), use_container_width=True, hide_index=True)
 
                 if st.button("📤 Programar Campaña para estos Seriales", use_container_width=True):
@@ -270,6 +309,7 @@ with tab_campanas:
 
                                 if ser and ser != "NAN" and msg and msg != "NAN":
                                     ref_doc = db.collection("deudas").document(ser)
+                                    # merge=True preserva el monto de deuda si el comercio debe dinero
                                     batch.set(ref_doc, {
                                         "campana_activa": True,
                                         "campana_titulo": tit,
@@ -291,7 +331,7 @@ with tab_campanas:
             except Exception as e:
                 st.error(f"Error procesando el archivo o guardando en Firebase: {e}")
 
-    # MODALIDAD 3: UN SOLO SERIAL
+    # MODALIDAD 3: UN SOLO SERIAL RÁPIDO
     with subtab_individual:
         st.markdown("##### Enviar Mensaje Directo a 1 Solo Terminal")
         with st.form("form_individual"):
@@ -353,16 +393,16 @@ with tab_busqueda:
                 else:
                     st.info(f"🟢 El serial **{serial_buscado}** NO aparece en el reporte de deudas. Operará como **SOLVENTE**.")
             except ResourceExhausted:
-                st.error("🛑 Se alcanzó el límite diario gratuito de lecturas en Firebase (50,000 lecturas/día). La cuota se reinicia automáticamente a las 4:00 AM (hora de Venezuela).")
+                st.error("🛑 Se alcanzó el límite diario gratuito de lecturas en Firebase (50,000 lecturas/día). Se reinicia a las 4:00 AM (hora de Venezuela).")
             except Exception as e:
                 st.error(f"Error consultando el serial: {e}")
 
 # ------------------------------------------------------------------------------
-# PESTAÑA 3: INDICADORES DE CARTERA (BAJO DEMANDA PARA CUIDAR CUOTA)
+# PESTAÑA 3: INDICADORES DE CARTERA (BAJO DEMANDA + CACHÉ COMPARTIDO 6 HORAS)
 # ------------------------------------------------------------------------------
 with tab_kpis:
     st.subheader("Estado General de la Cartera con Deuda")
-    st.caption("🛡️ **Modo Ahorro Activo:** Para no agotar tus lecturas gratuitas de Firebase, el análisis completo de los +17,000 registros solo se consulta cuando lo solicitas y queda guardado en caché por 6 horas.")
+    st.caption("🛡️ **Modo Ahorro Activo:** Los indicadores leen la cartera solo bajo petición y se guardan en memoria compartida por 6 horas para todos los usuarios.")
 
     col_btn1, col_btn2 = st.columns(2)
     if col_btn1.button("📊 Cargar / Mostrar Analítica de Cartera", use_container_width=True):
@@ -420,13 +460,116 @@ with tab_kpis:
                     file_name=f"deudores_haypunto_{datetime.now().strftime('%Y%m%d')}.csv",
                     mime="text/csv"
                 )
+            else:
+                st.info("Actualmente la colección 'deudas' está vacía o no registra comercios con mora.")
 
             st.divider()
             st.markdown("#### 📡 Últimas 50 Confirmaciones desde los POS")
             if not df_historial.empty:
                 st.dataframe(df_historial, use_container_width=True, hide_index=True)
+            else:
+                st.caption("No hay eventos registrados en el historial.")
 
         except ResourceExhausted:
-            st.error("🛑 **Cuota diaria gratuita alcanzada en Firebase (Plan Spark):** Hoy ya se consumieron las 50,000 lecturas gratuitas debido a las recargas completas de la cartera. El contador de Google se reinicia a las **4:00 AM (hora de Venezuela)**. Con este nuevo Modo Ahorro instalado, mañana no volverá a agotarse.")
+            st.error("🛑 **Cuota diaria gratuita alcanzada en Firebase:** El contador de Google se reinicia a las **4:00 AM (hora de Venezuela)**.")
         except Exception as e:
             st.error(f"Error cargando indicadores: {e}")
+
+# ==============================================================================
+# 7. ZONA EXCLUSIVA DE MANTENIMIENTO Y PILOTO (SOLO VISIBLE PARA 'ADMIN')
+# ==============================================================================
+if st.session_state.usuario_activo == "admin":
+    st.divider()
+    with st.expander("🛠️ Zona de Mantenimiento y Reseteo para Piloto / Lanzamiento (Solo Admin)"):
+        st.warning(
+            "⚠️ **Atención:** Estas acciones borran documentos directamente en Firebase Firestore. "
+            "El plan gratuito permite eliminar hasta **20,000 documentos por día**."
+        )
+
+        col_del1, col_del2 = st.columns(2)
+
+        # Botón 1: Limpiar colección 'deudas'
+        with col_del1:
+            st.markdown("##### 1. Limpiar Cartera (`deudas`)")
+            confirmar_deudas = st.checkbox("Confirmo vaciar toda la colección 'deudas'")
+            if st.button("🗑️ Vaciar Colección Deudas", disabled=not confirmar_deudas, use_container_width=True):
+                try:
+                    with st.spinner("Eliminando registros antiguos por lotes..."):
+                        borrados = vaciar_coleccion_firestore("deudas")
+                        st.cache_data.clear()
+                    st.success(f"✅ ¡Limpieza completada! Se eliminaron **{borrados:,}** documentos de 'deudas'.")
+                except Exception as e:
+                    st.error(f"Proceso detenido (verifica cuota disponible): {e}")
+
+        # Botón 2: Limpiar colección 'historial_notificaciones'
+        with col_del2:
+            st.markdown("##### 2. Limpiar Historial de Pruebas")
+            confirmar_hist = st.checkbox("Confirmo borrar el 'historial_notificaciones'")
+            if st.button("🧹 Vaciar Historial POS", disabled=not confirmar_hist, use_container_width=True):
+                try:
+                    with st.spinner("Limpiando historial de pruebas..."):
+                        borrados_h = vaciar_coleccion_firestore("historial_notificaciones")
+                        st.cache_data.clear()
+                    st.success(f"✅ ¡Historial como nuevo! Se borraron **{borrados_h:,}** registros.")
+                except Exception as e:
+                    st.error(f"Error limpiando historial: {e}")
+
+        st.divider()
+
+        # Cargador rápido de Cartera de Deudas para el Piloto
+        st.markdown("##### 📥 3. Subir Nueva Cartera Limpia de Deudas (Piloto / Producción)")
+        st.caption("Descarga la plantilla o sube un Excel (`.xlsx`) con las columnas: **`Serial`**, **`Cliente`**, **`Rif`**, **`Cuotas`**, **`Monto`**.")
+
+        # Plantilla descargable para cargar cartera de deudas
+        df_plantilla_deuda = pd.DataFrame({
+            "Serial": ["17286WL26748262", "NDB300004370"],
+            "Cliente": ["COMERCIALIZADORA DE TODO Y +, C.A.", "PANADERIA EL SOL, C.A."],
+            "Rif": ["J412152386", "J300123456"],
+            "Cuotas": [3, 0],
+            "Monto": [90.0, 0.0]
+        })
+        buf_deuda = io.BytesIO()
+        with pd.ExcelWriter(buf_deuda, engine="openpyxl") as writer:
+            df_plantilla_deuda.to_excel(writer, index=False, sheet_name="Deudas_Piloto")
+
+        st.download_button(
+            label="📥 Descargar Plantilla para Cartera de Deudas (.xlsx)",
+            data=buf_deuda.getvalue(),
+            file_name="Plantilla_Cartera_Piloto.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+
+        archivo_piloto = st.file_uploader("Selecciona el Excel con los clientes de la prueba piloto", type=["xlsx", "xls", "csv"], key="up_piloto")
+        if archivo_piloto is not None:
+            try:
+                df_p = pd.read_csv(archivo_piloto, sep=None, engine="python", encoding="utf-8-sig") if archivo_piloto.name.endswith(".csv") else pd.read_excel(archivo_piloto)
+                df_p.columns = [c.strip().capitalize() for c in df_p.columns]
+                st.dataframe(df_p.head(10), use_container_width=True, hide_index=True)
+
+                if st.button("🚀 Cargar estos Clientes a 'deudas'", use_container_width=True):
+                    if "Serial" not in df_p.columns or "Monto" not in df_p.columns:
+                        st.error("❌ El Excel debe incluir al menos las columnas 'Serial' y 'Monto'.")
+                    else:
+                        batch_p = db.batch()
+                        cargados = 0
+                        with st.spinner("Subiendo cartera del piloto a Firebase..."):
+                            for _, f in df_p.iterrows():
+                                ser_p = str(f.get("Serial", "")).strip().upper()
+                                if ser_p and ser_p not in ["NAN", "TOTAL", "TOTAL:", "SUBTOTAL"]:
+                                    ref_p = db.collection("deudas").document(ser_p)
+                                    batch_p.set(ref_p, {
+                                        "cliente": str(f.get("Cliente", "Comercio")).strip(),
+                                        "rif": str(f.get("Rif", "---")).strip().upper(),
+                                        "cuotas": int(float(f.get("Cuotas", 0) or 0)),
+                                        "monto": float(f.get("Monto", 0.0) or 0)
+                                    })
+                                    cargados += 1
+                                    if cargados % 400 == 0:
+                                        batch_p.commit()
+                                        batch_p = db.batch()
+                            if cargados % 400 != 0:
+                                batch_p.commit()
+                            st.cache_data.clear()
+                        st.success(f"🎉 ¡Base de datos lista! Se cargaron **{cargados}** comercios para tu piloto.")
+            except Exception as e:
+                st.error(f"Error procesando el archivo de cartera: {e}")
